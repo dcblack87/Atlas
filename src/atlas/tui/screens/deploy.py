@@ -79,13 +79,23 @@ class DeployScreen(Screen):
         if self.atlas.config:
             for name in self.atlas.config.apps:
                 picker.append(ListItem(Static(plain(name)), name=name))
+            if self.atlas.config.apps:
+                picker.index = 0  # preflight the first app straight away
+        picker.focus()
         stream = self.query_one("#stream", StreamLog)
         profile = self.atlas.profile
         stream.set_flush_period(0 if profile.name == "standard" else 2.0)
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        # The old preflight belongs to the old app: drop it now, so d can never
+        # deploy the app that was highlighted before this one.
+        self._preflight = None
         if not self._deploying:
             self.run_worker(self._run_preflight(), exclusive=True, group="preflight")
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        # Enter on an app means "deploy this"; the typed confirmation still gates it.
+        self.action_deploy()
 
     def _selected_app(self) -> str | None:
         item = self.query_one("#picker", ListView).highlighted_child
@@ -101,9 +111,12 @@ class DeployScreen(Screen):
         try:
             pf = await rt.deployer.preflight(app_name)
         except (DeployError, Exception) as e:
-            widget.update(plain(f"preflight failed: {e}"))
-            self._preflight = None
+            if self._selected_app() == app_name:
+                widget.update(plain(f"preflight failed: {e}"))
+                self._preflight = None
             return
+        if self._selected_app() != app_name:
+            return  # the highlight moved on while this ran; its own preflight owns the panel
         self._preflight = pf
         drift = {
             True: "✓ deployed sha matches origin",
@@ -125,9 +138,10 @@ class DeployScreen(Screen):
     # ── actions ──────────────────────────────────────────────────────
 
     def action_deploy(self) -> None:
-        pf = self._preflight
-        if pf is None or self._deploying:
+        if not self._ready_to_mutate():
             return
+        pf = self._preflight
+        assert pf is not None
         detail = (
             f"host {pf.host}\npath {pf.path}\ncommand {pf.command}\n"
             f"sha {_short(pf.deployed_sha)} → {_short(pf.remote_sha)}"
@@ -146,9 +160,27 @@ class DeployScreen(Screen):
     def action_rollback(self) -> None:
         pf = self._preflight
         rt = self.atlas.runtime
-        if pf is None or self._deploying or rt is None:
+        if not self._ready_to_mutate() or pf is None or rt is None:
             return
         self.run_worker(self._offer_rollback(pf), exclusive=True, group="deploy")
+
+    def _ready_to_mutate(self) -> bool:
+        """Say why d/r can't act yet instead of ignoring the key."""
+        if self._deploying:
+            self.notify(
+                "the last deploy is still running or verifying, wait for its result",
+                severity="warning",
+                timeout=4,
+            )
+            return False
+        if self._preflight is None:
+            app_name = self._selected_app()
+            self.notify(
+                f"preflight for {app_name} is still running" if app_name else "select an app first",
+                timeout=3,
+            )
+            return False
+        return True
 
     async def _offer_rollback(self, pf: Preflight) -> None:
         rt = self.atlas.runtime
@@ -182,6 +214,9 @@ class DeployScreen(Screen):
             return
         stream = self.query_one("#stream", StreamLog)
         self._deploying = True
+        self.query_one("#preflight", Static).update(
+            plain(f"deploying {app_name}… the screen unlocks once verification finishes")
+        )
         try:
             async for line in rt.deployer.deploy(app_name, phrase, checkout_sha=checkout_sha):
                 if self.is_mounted:
@@ -197,6 +232,10 @@ class DeployScreen(Screen):
             # the screen may be gone if the worker was cancelled from outside
             if self.is_mounted:
                 stream.finish()
+                # Clicking into the output to scroll it moves focus there, and the
+                # arrow keys then scroll the log instead of choosing the next app.
+                self.query_one("#picker", ListView).focus()
+                self.notify(f"{app_name} deploy finished, pick the next app", timeout=4)
                 await self._run_preflight()
 
 

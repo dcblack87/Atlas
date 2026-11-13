@@ -9,6 +9,7 @@ thing that loads the box.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shlex
 import time
@@ -80,13 +81,18 @@ class SSHTransport:
         return conn
 
     async def run(self, cmd: list[str], *, timeout: float = 30) -> Result:
-        conn = await self._connection()
         start = time.monotonic()
         async with self._channels:
+            process = await self._open(shlex.join(cmd))
             try:
-                completed = await asyncio.wait_for(conn.run(shlex.join(cmd), check=False), timeout)
+                completed = await asyncio.wait_for(process.wait(check=False), timeout)
             except (OSError, asyncssh.Error) as e:
                 raise HostUnreachable(self.host, str(e)) from e
+            finally:
+                # A timed-out command must give its channel back. Left open, it
+                # counts against the server's MaxSessions until no new channel
+                # can be opened on this connection at all.
+                process.close()
         return Result(
             exit_code=completed.exit_status or 0,
             stdout=_text(completed.stdout),
@@ -94,14 +100,43 @@ class SSHTransport:
             duration_ms=int((time.monotonic() - start) * 1000),
         )
 
-    async def stream(self, cmd: list[str], *, timeout: float = 900) -> AsyncIterator[str]:
+    async def _open(self, command: str, **kwargs: object) -> asyncssh.SSHClientProcess:
+        """Open a channel, replacing the connection once if it refuses.
+
+        A connection can stay up while refusing every new channel ("open
+        failed"): sessions leaked on the server, or a session layer that went
+        stale while the client slept. Keeping it means every collector fails
+        until keepalives finally notice, and that read as the host going down
+        and coming back many times a day. One fresh connection settles which
+        it is: a host that is really down fails to connect.
+        """
         conn = await self._connection()
+        try:
+            return await conn.create_process(command, **kwargs)
+        except asyncssh.ChannelOpenError as e:
+            log.info("%s refused a channel (%s), reconnecting", self.host, e.reason)
+            await self._discard(conn)
+        except (OSError, asyncssh.Error) as e:
+            await self._discard(conn)
+            raise HostUnreachable(self.host, str(e)) from e
+        conn = await self._connection()
+        try:
+            return await conn.create_process(command, **kwargs)
+        except (OSError, asyncssh.Error) as e:
+            await self._discard(conn)
+            raise HostUnreachable(self.host, str(e)) from e
+
+    async def _discard(self, conn: asyncssh.SSHClientConnection) -> None:
+        if self._conn is conn:
+            self._conn = None
+        conn.close()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(conn.wait_closed(), 5)
+
+    async def stream(self, cmd: list[str], *, timeout: float = 900) -> AsyncIterator[str]:
         deadline = time.monotonic() + timeout
         async with self._channels:
-            try:
-                process = await conn.create_process(shlex.join(cmd), stderr=asyncssh.STDOUT)
-            except (OSError, asyncssh.Error) as e:
-                raise HostUnreachable(self.host, str(e)) from e
+            process = await self._open(shlex.join(cmd), stderr=asyncssh.STDOUT)
             try:
                 while True:
                     remaining = deadline - time.monotonic()
@@ -117,6 +152,9 @@ class SSHTransport:
                 exit_status = process.exit_status
             finally:
                 process.terminate()
+                # terminate() is only a signal, which the remote may ignore;
+                # close() is what frees the channel, so wait_closed() returns.
+                process.close()
                 await process.wait_closed()
         if exit_status != 0:
             raise CommandFailed(self.host, exit_status if exit_status is not None else -1)
