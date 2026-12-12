@@ -47,6 +47,8 @@ apps = ["sitefarm"]
 #   "compose"          — docker compose stack in `path`
 #   "single-container" — one container built/run by a deploy script
 #   "multi-site"       — one image, N per-site containers (ports in sites/<name>/.port)
+#                        A site whose container is not <container_prefix><name> says so
+#                        in sites/<name>/.container.
 
 [apps.exampleapp]
 kind = "compose"

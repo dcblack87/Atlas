@@ -72,14 +72,20 @@ class DiscoveryCollector(Collector):
     async def _discover_sites(
         self, transport: Transport, app_name: str, app: AppConfig
     ) -> list[Entity]:
-        """Read sites/<name>/.port files — the multi-site convention's source of truth."""
+        """Read sites/<name>/.port files — the multi-site convention's source of truth.
+
+        A site may also carry a `.container` file naming its container, for the one
+        that does not follow `<container_prefix><name>` (a site that existed before
+        the app became a farm and kept its old container name).
+        """
         result = await transport.run(
             [
                 "sh",
                 "-c",
                 f"for f in {shlex.quote(str(app.sites_dir))}/*/.port; do "
-                f"[ -f \"$f\" ] && printf '%s\\t%s\\n' "
-                f'"$(basename "$(dirname "$f")")" "$(cat "$f")"; '
+                f"[ -f \"$f\" ] && printf '%s\\t%s\\t%s\\n' "
+                f'"$(basename "$(dirname "$f")")" "$(cat "$f")" '
+                f'"$(cat "$(dirname "$f")/.container" 2>/dev/null)"; '
                 f"done",
             ],
             timeout=15,
@@ -95,16 +101,20 @@ _SITE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 def parse_sites(stdout: str, app_name: str, container_prefix: str) -> list[Entity]:
     sites: list[Entity] = []
     for line in stdout.strip().splitlines():
-        name, _, port = line.partition("\t")
-        name, port = name.strip(), port.strip()
+        name, _, rest = line.partition("\t")
+        port, _, named = rest.partition("\t")
+        name, port, named = name.strip(), port.strip(), named.strip()
         if not _SITE_NAME.match(name) or not port.isdigit():
             continue
+        # The stated container name is held to the same rule as a site name: it
+        # ends up in commands too. One that does not pass is ignored.
+        container = named if _SITE_NAME.match(named) else f"{container_prefix}{name}"
         sites.append(
             Entity(
                 EntityKind.SITE,
                 f"site:{app_name}/{name}",
                 parent=f"app:{app_name}",
-                attrs={"port": int(port), "container": f"{container_prefix}{name}"},
+                attrs={"port": int(port), "container": container},
             )
         )
     return sites

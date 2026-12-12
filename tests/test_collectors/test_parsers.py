@@ -273,3 +273,13 @@ class TestSiteDiscovery:
 
     def test_junk_lines_skipped(self) -> None:
         assert parse_sites("badline\nname\tnotaport\n", "x", "") == []
+
+    def test_site_can_name_its_own_container(self) -> None:
+        # The first site kept the name it had before the app became a farm.
+        sites = parse_sites("first\t3100\tlegacy-app\nsecond\t3101\t\n", "farm", "farm-")
+        assert sites[0].attrs == {"port": 3100, "container": "legacy-app"}
+        assert sites[1].attrs == {"port": 3101, "container": "farm-second"}
+
+    def test_unsafe_container_name_is_ignored(self) -> None:
+        sites = parse_sites("first\t3100\tx; rm -rf /\n", "farm", "farm-")
+        assert sites[0].attrs == {"port": 3100, "container": "farm-first"}
